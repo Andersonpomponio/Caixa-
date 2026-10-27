@@ -7,7 +7,7 @@ Aplicativo instalável para controlar entradas, saídas e boletos das unidades.
 - Endereço: https://andersonpomponio.github.io/Caixa-/
 - Publicação: GitHub Pages, branch `main`, pasta raiz.
 - Arquivos principais: `index.html`, `sw.js`, `manifest.webmanifest` e `icon.svg`.
-- Versão atual do aplicativo: 34.
+- Versão atual do aplicativo: 35.
 
 ## Organização do painel
 
@@ -25,7 +25,7 @@ uma cópia local para permitir recuperação quando a conexão oscila.
 A sincronização usa três mecanismos:
 
 1. Atualização em tempo real quando outro aparelho altera o banco.
-2. Conferência periódica a cada 30 segundos para recuperar eventos perdidos.
+2. Conferência periódica a cada 20 segundos para recuperar eventos perdidos.
 3. Botão **Atualizar**, que confere os dados e procura uma versão nova do app.
 
 Exclusões são permanentes e registradas separadamente para não reaparecerem.
@@ -36,11 +36,16 @@ Um boleto pago não pode voltar ao estado aberto, mesmo que um aparelho antigo
 envie uma cópia desatualizada. Quando outro aparelho já deu a baixa, o app busca
 o registro oficial e atualiza imediatamente a lista de vencidos.
 
+Ao voltar do segundo plano, o celular inicia uma leitura oficial do Supabase
+sem esperar uma conexão Realtime antiga. Leituras e encerramentos de canais têm
+limite de tempo, evitando que uma conexão congelada bloqueie todas as próximas
+atualizações. O canal Realtime também é recriado quando a tela volta a aparecer.
+
 ## Atualização no celular ou iPad
 
 1. Feche o Caixa Central nos dois aparelhos.
 2. Abra novamente pelo ícone da tela inicial.
-3. Confira no texto de sincronização se aparece `versão 34`.
+3. Confira no texto de sincronização se aparece `versão 35`.
 4. Se necessário, toque no botão **Atualizar** uma vez.
 
 Quando uma versão nova é instalada, o aplicativo recarrega automaticamente.

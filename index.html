@@ -610,12 +610,16 @@ let syncRefreshAgain = false;
 let syncRetryTimer = null;
 let syncResumeTimer = null;
 let syncPollTimer = null;
+let syncRefreshStartedAt = 0;
+let realtimeConnectPromise = null;
 let realtimeStatus = 'CLOSED';
 let localChangeVersion = 0;
 let deletedTransactionIds = new Set();
 let deletedBillIds = new Set();
-const APP_VERSION = '34';
-const SYNC_POLL_INTERVAL = 30000;
+const APP_VERSION = '35';
+const SYNC_POLL_INTERVAL = 20000;
+const SYNC_REQUEST_TIMEOUT = 15000;
+const REALTIME_RESET_TIMEOUT = 4000;
 const LOGIN_USERS = {
   anderson: {name:'Anderson', email:'anderson@caixacentral.local'},
   luciane: {name:'Luciane', email:'luciane@caixacentral.local'},
@@ -1152,6 +1156,15 @@ function scheduleSyncRetry(delay=5000){
   syncRetryTimer = setTimeout(()=>refreshCloudData(), delay);
 }
 
+function withSyncTimeout(promise, timeout, label){
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject)=>{
+    timer = setTimeout(()=>reject(new Error(`${label} excedeu ${Math.round(timeout/1000)} segundos`)), timeout);
+  });
+  return Promise.race([Promise.resolve(promise), timeoutPromise])
+    .finally(()=>clearTimeout(timer));
+}
+
 function startSyncPolling(){
   clearInterval(syncPollTimer);
   if(!syncUser) return;
@@ -1167,14 +1180,23 @@ function stopSyncPolling(){
   syncPollTimer = null;
 }
 
-async function refreshCloudData({announce=false}={}){
+async function refreshCloudData({announce=false, force=false}={}){
   if(!supabaseClient || !syncUser || navigator.onLine===false) return false;
   if(syncRefreshPromise){
-    syncRefreshAgain = true;
-    return syncRefreshPromise;
+    const age = Date.now() - syncRefreshStartedAt;
+    if(!force && age < SYNC_REQUEST_TIMEOUT){
+      syncRefreshAgain = true;
+      return syncRefreshPromise;
+    }
+    // O Safari pode congelar uma requisição quando o celular entra em segundo
+    // plano. Não deixe essa promessa antiga bloquear todas as leituras futuras.
+    console.warn('[sync] Descartando conferência antiga', {age});
+    syncRefreshPromise = null;
+    syncRefreshAgain = false;
   }
   if(announce) updateSyncUi('Buscando os dados mais recentes…');
-  syncRefreshPromise = (async()=>{
+  syncRefreshStartedAt = Date.now();
+  const refreshTask = (async()=>{
     try{
       const previousSignature = syncViewSignature();
       console.info('[sync] Iniciando conferência completa');
@@ -1209,22 +1231,52 @@ async function refreshCloudData({announce=false}={}){
       return false;
     }
   })();
+  const ownedPromise = withSyncTimeout(refreshTask, SYNC_REQUEST_TIMEOUT, 'A conferência dos dados')
+    .catch(error=>{
+      console.error('[sync] Conferência expirou', error);
+      updateSyncUi('A conexão demorou demais. Reconectando…');
+      scheduleSyncRetry(1000);
+      return false;
+    });
+  syncRefreshPromise = ownedPromise;
   try{
-    return await syncRefreshPromise;
+    return await ownedPromise;
   }finally{
-    syncRefreshPromise = null;
-    if(syncRefreshAgain){
-      syncRefreshAgain = false;
-      scheduleSyncRetry(200);
+    // Uma conferência expirada pode terminar depois que outra já começou.
+    // Somente a execução ainda ativa pode liberar o bloqueio global.
+    if(syncRefreshPromise === ownedPromise){
+      syncRefreshPromise = null;
+      syncRefreshStartedAt = 0;
+      if(syncRefreshAgain){
+        syncRefreshAgain = false;
+        scheduleSyncRetry(200);
+      }
     }
   }
 }
 
 async function startRealtimeChannel(){
   if(!supabaseClient || !syncUser || document.hidden) return;
-  if(syncChannel) await syncChannel.unsubscribe();
-  realtimeStatus = 'CONNECTING';
-  syncChannel = supabaseClient.channel('shared-cash-central')
+  if(realtimeConnectPromise) return realtimeConnectPromise;
+  const connectTask = (async()=>{
+    const previousChannel = syncChannel;
+    syncChannel = null;
+    realtimeStatus = 'CONNECTING';
+    if(previousChannel){
+      try{
+        await withSyncTimeout(
+          supabaseClient.removeChannel(previousChannel),
+          REALTIME_RESET_TIMEOUT,
+          'O encerramento da conexão antiga'
+        );
+      }catch(error){
+        // A conexão anterior pode estar congelada pelo sistema operacional.
+        // Criar um canal novo é mais seguro do que bloquear a sincronização.
+        console.warn('[sync] Canal antigo não encerrou a tempo', error);
+      }
+    }
+    if(document.hidden || !syncUser) return;
+    syncChannel = supabaseClient.channel(`shared-cash-central-${Date.now()}`)
     .on('postgres_changes', {
       event:'*', schema:'public', table:'shared_cash_state', filter:'id=eq.central',
     }, payload=>{
@@ -1272,6 +1324,12 @@ async function startRealtimeChannel(){
         scheduleSyncRetry(3000);
       }
     });
+  })();
+  const ownedConnectPromise = connectTask.finally(()=>{
+    if(realtimeConnectPromise === ownedConnectPromise) realtimeConnectPromise = null;
+  });
+  realtimeConnectPromise = ownedConnectPromise;
+  return ownedConnectPromise;
 }
 
 function resumeSync(){
@@ -1279,8 +1337,11 @@ function resumeSync(){
   startSyncPolling();
   clearTimeout(syncResumeTimer);
   syncResumeTimer = setTimeout(async()=>{
-    if(realtimeStatus!=='SUBSCRIBED') await startRealtimeChannel();
-    await refreshCloudData();
+    // A leitura oficial não depende do WebSocket: ela começa imediatamente.
+    // Em paralelo, substituímos qualquer canal que tenha congelado em segundo plano.
+    const refreshPromise = refreshCloudData({force:true});
+    const channelPromise = startRealtimeChannel();
+    await Promise.allSettled([refreshPromise, channelPromise]);
   },250);
 }
 
@@ -1300,10 +1361,11 @@ async function startSync(user){
   syncUser = user;
   startSyncPolling();
   updateSyncUi('Conectando a sincronização…');
-  const ready = await refreshCloudData({announce:true});
+  const refreshPromise = refreshCloudData({announce:true, force:true});
   await startRealtimeChannel();
-  if(ready) hideLoginGate();
-  else showLoginGate('Não foi possível conectar esta caixa. Confira a internet e tente entrar novamente.');
+  const ready = await refreshPromise;
+  hideLoginGate();
+  if(!ready) scheduleSyncRetry(1000);
 }
 
 async function initSync(){
@@ -1318,18 +1380,22 @@ async function initSync(){
     showLoginGate();
   }
   supabaseClient.auth.onAuthStateChange((_event, session)=>{
-    if(session) startSync(session.user);
-    else{
-      if(syncChannel) syncChannel.unsubscribe();
-      syncChannel = null;
-      syncUser = null;
-      realtimeStatus = 'CLOSED';
-      clearTimeout(syncRetryTimer);
-      clearTimeout(syncResumeTimer);
-      stopSyncPolling();
-      updateSyncUi();
-      showLoginGate();
-    }
+    // Deferir chamadas ao cliente evita disputar o bloqueio interno da sessão.
+    setTimeout(()=>{
+      if(session) startSync(session.user);
+      else{
+        const previousChannel = syncChannel;
+        syncChannel = null;
+        syncUser = null;
+        realtimeStatus = 'CLOSED';
+        clearTimeout(syncRetryTimer);
+        clearTimeout(syncResumeTimer);
+        stopSyncPolling();
+        if(previousChannel) supabaseClient.removeChannel(previousChannel).catch(()=>{});
+        updateSyncUi();
+        showLoginGate();
+      }
+    }, 0);
   });
 }
 
@@ -2457,7 +2523,12 @@ barcodeFile.onchange = async event=>{
 };
 window.addEventListener('pagehide', stopBarcodeCamera);
 document.addEventListener('visibilitychange', ()=>{
-  if(document.hidden) stopBarcodeCamera();
+  if(document.hidden){
+    stopBarcodeCamera();
+    stopSyncPolling();
+    // O sistema pode suspender o WebSocket sem emitir CLOSED.
+    realtimeStatus = 'SUSPENDED';
+  }
   else resumeSync();
 });
 window.addEventListener('online', resumeSync);

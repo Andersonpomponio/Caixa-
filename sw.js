@@ -1,4 +1,4 @@
-const CACHE_NAME = 'central-caixa-v34';
+const CACHE_NAME = 'central-caixa-v35';
 const APP_SHELL = [
   './',
   './index.html',
