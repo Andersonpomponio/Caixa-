@@ -336,6 +336,18 @@
   @keyframes pane-in{from{opacity:.35;transform:translateY(5px)}to{opacity:1;transform:none}}
   .pane-intro{margin:-3px 2px 12px;color:var(--ink-soft);font-size:11.5px;line-height:1.45;}
   @media(max-width:430px){.dashboard-nav{top:6px;gap:3px;padding:4px;}.dashboard-nav-btn{min-height:42px;padding:7px 3px;font-size:10px;}}
+  .dashboard-nav{grid-template-columns:repeat(5,minmax(0,1fr));}
+  @media(max-width:430px){.dashboard-nav-btn{white-space:normal;overflow-wrap:anywhere;}}
+  .weekly-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px;}
+  .weekly-controls button{min-height:44px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);color:var(--ink);font:inherit;cursor:pointer;}
+  .weekly-range{font-size:14px;font-weight:700;flex:1 1 100%;}
+  .weekly-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:10px;}
+  .weekly-card{padding:14px;border:1px solid var(--line);border-radius:14px;background:var(--surface-2);}
+  .weekly-card h3{margin:0 0 8px;font-size:16px;}
+  .weekly-card dl{margin:0;font-size:14px;}
+  .weekly-card dl div{display:flex;justify-content:space-between;gap:8px;padding:6px 0;}
+  .weekly-card dd{margin:0;text-align:right;flex-shrink:0;}
+  .weekly-card dl div:last-child{border-top:1px solid var(--line);font-weight:800;}
 </style>
 </head>
 <body>
@@ -405,6 +417,7 @@
     <button type="button" class="dashboard-nav-btn on" data-section="summary" role="tab" aria-selected="true">Resumo</button>
     <button type="button" class="dashboard-nav-btn" data-section="transactions" role="tab" aria-selected="false">Lançamentos</button>
     <button type="button" class="dashboard-nav-btn" data-section="bills" role="tab" aria-selected="false">Boletos</button>
+    <button type="button" class="dashboard-nav-btn" id="weeklyTab" data-section="weekly" role="tab" aria-controls="weeklyPane" aria-selected="false">A pagar</button>
     <button type="button" class="dashboard-nav-btn" data-section="analytics" role="tab" aria-selected="false">Análises</button>
   </nav>
 
@@ -461,6 +474,20 @@
       <div class="bill-results-info" id="billResultsInfo"></div>
       <div class="bill-list" id="billList"></div>
       <div class="bill-pagination" id="billPagination"></div>
+    </div>
+  </section>
+
+  <section class="dashboard-pane" id="weeklyPane" data-pane="weekly" role="tabpanel" aria-labelledby="weeklyTab" hidden>
+    <div class="panel">
+      <h2>A pagar por semana</h2>
+      <div class="weekly-controls">
+        <span class="weekly-range" id="weeklyRange" aria-live="polite"></span>
+        <button type="button" id="weeklyPrev">Anterior</button>
+        <button type="button" id="weeklyToday">Esta semana</button>
+        <button type="button" id="weeklyNext">Próxima</button>
+      </div>
+      <p class="pane-intro" id="weeklyNote"></p>
+      <div class="weekly-grid" id="weeklyTotals"></div>
     </div>
   </section>
 
@@ -591,7 +618,8 @@ let txTypeFilter = 'all';
 let txPeriodFilter = 'month';
 let txPage = 1;
 const TX_PER_PAGE = 10;
-const DASHBOARD_SECTIONS = ['summary','transactions','bills','analytics'];
+const DASHBOARD_SECTIONS = ['summary','transactions','bills','weekly','analytics'];
+let weeklyOffset = 0;
 let activeSection = 'summary';
 try{ activeSection = localStorage.getItem('oag_fluxo_active_section') || 'summary'; }catch(e){}
 if(!DASHBOARD_SECTIONS.includes(activeSection)) activeSection = 'summary';
@@ -600,7 +628,9 @@ let periodDate = new Date(formatLocalDate(new Date()) + 'T00:00:00');
 const SUPABASE_URL = 'https://nynpmqlnxvmihusmfffo.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_p7L4enXB-29lvVO4gNegLA_UnIBtJty';
 const supabaseClient = window.supabase
-  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)
+  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+    global:{fetch:(input, options)=>fetch(input, {...options, cache:'no-store'})},
+  })
   : null;
 let syncUser = null;
 let syncChannel = null;
@@ -611,12 +641,13 @@ let syncRetryTimer = null;
 let syncResumeTimer = null;
 let syncPollTimer = null;
 let syncRefreshStartedAt = 0;
+let syncReadController = null;
 let realtimeConnectPromise = null;
 let realtimeStatus = 'CLOSED';
 let localChangeVersion = 0;
 let deletedTransactionIds = new Set();
 let deletedBillIds = new Set();
-const APP_VERSION = '35';
+const APP_VERSION = '36';
 const SYNC_POLL_INTERVAL = 20000;
 const SYNC_REQUEST_TIMEOUT = 15000;
 const REALTIME_RESET_TIMEOUT = 4000;
@@ -720,6 +751,64 @@ function activeBills(items){
     .filter(item=>item && !deletedBillIds.has(item.id));
 }
 
+function weeklyBillTotals(items, units, today, offset){
+  // Datas de vencimento são dias de calendário. UTC aqui evita depender do fuso do aparelho.
+  const monday = new Date(today + 'T00:00:00Z');
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7 + offset * 7);
+  const sunday = new Date(monday);
+  sunday.setUTCDate(sunday.getUTCDate() + 6);
+  const start = monday.toISOString().slice(0, 10);
+  const end = sunday.toISOString().slice(0, 10);
+  const cutoff = offset === 0 ? today : start;
+  const byUnit = new Map(units.map(unit=>[unit.id,{name:unit.name, carried:0, week:0}]));
+  const total = {name:'Total geral', carried:0, week:0};
+  for(const bill of items){
+    if(bill.paid || !/^\d{4}-\d{2}-\d{2}$/.test(bill.dueDate) || bill.dueDate > end) continue;
+    const unit = byUnit.get(bill.storeId);
+    const value = Math.round(Number(bill.value) * 100);
+    if(!unit || !Number.isSafeInteger(value) || value <= 0) continue;
+    const bucket = bill.dueDate < cutoff ? 'carried' : 'week';
+    unit[bucket] += value;
+    total[bucket] += value;
+  }
+  return {monday, sunday, rows:[total, ...byUnit.values()]};
+}
+
+function renderWeeklyPayables(){
+  const {monday, sunday, rows} = weeklyBillTotals(
+    activeBills(bills), stores, formatLocalDate(new Date()), weeklyOffset
+  );
+  const dates = new Intl.DateTimeFormat('pt-BR', {timeZone:'UTC', dateStyle:'short'});
+  document.getElementById('weeklyRange').textContent = `${dates.format(monday)} a ${dates.format(sunday)}`;
+  document.getElementById('weeklyNote').textContent = weeklyOffset === 0
+    ? 'Boletos em aberto, incluindo os vencidos e os que vencem de hoje até domingo.'
+    : 'Projeção com os boletos ainda em aberto. Valores anteriores à semana entram no saldo acumulado.';
+  const cards = rows.map(row=>{
+    const card = document.createElement('article');
+    card.className = 'weekly-card';
+    const title = document.createElement('h3');
+    title.textContent = row.name;
+    const amounts = document.createElement('dl');
+    const lines = [
+      [weeklyOffset === 0 ? 'Atrasados' : 'Anteriores à semana', row.carried],
+      [weeklyOffset === 0 ? 'Vencem até domingo' : 'Vencem na semana', row.week],
+      ['Total a pagar', row.carried + row.week],
+    ];
+    for(const [label, cents] of lines){
+      const line = document.createElement('div');
+      const term = document.createElement('dt');
+      const value = document.createElement('dd');
+      term.textContent = label;
+      value.textContent = fmt(cents / 100);
+      line.append(term, value);
+      amounts.append(line);
+    }
+    card.append(title, amounts);
+    return card;
+  });
+  document.getElementById('weeklyTotals').replaceChildren(...cards);
+}
+
 function mergeBillVersions(remoteItems, localItems){
   const merged = new Map();
   activeBills(remoteItems).forEach(item=>merged.set(item.id, item));
@@ -733,7 +822,7 @@ function mergeBillVersions(remoteItems, localItems){
     if(!current || paymentTakesPriority === true || (
       paymentTakesPriority === null
       && item.updatedAt
-      && (!current.updatedAt || item.updatedAt >= current.updatedAt)
+      && (!current.updatedAt || Date.parse(item.updatedAt) > Date.parse(current.updatedAt))
     )){
       merged.set(item.id, item);
     }
@@ -758,7 +847,9 @@ function updateSyncUi(message){
   const connected = Boolean(syncUser);
   const person = connected && Object.values(LOGIN_USERS).find(item=>item.email===syncUser.email);
   const statusMessage = message || (connected ? `Sincronizado como ${person ? person.name : 'usuário'}.` : 'Entre como Anderson ou Luciane pela tela inicial.');
-  status.textContent = `${statusMessage} · versão ${APP_VERSION}`;
+  const hasIncomplete = connected && activeTransactions(transactions).some(item=>!hasTransactionType(item));
+  const warning = hasIncomplete ? ' Há lançamentos sem tipo salvos neste aparelho.' : '';
+  status.textContent = `${statusMessage}${warning} · versão ${APP_VERSION}`;
   signOut.style.display = connected ? 'block' : 'none';
 }
 
@@ -828,9 +919,14 @@ function cloudRowToBill(row){
   };
 }
 
+function hasTransactionType(item){
+  return item.type === 'entrada' || item.type === 'saida';
+}
+
 async function upsertCloudTransactions(items){
-  const pending = activeTransactions(items);
-  if(!pending.length) return true;
+  const active = activeTransactions(items);
+  const pending = active.filter(hasTransactionType);
+  if(!pending.length) return active.length === 0;
   if(!supabaseClient || !syncUser) return false;
   const {data, error} = await supabaseClient
     .from('shared_cash_transactions')
@@ -843,14 +939,16 @@ async function upsertCloudTransactions(items){
     return false;
   }
   updateSyncUi('Lançamentos sincronizados.');
-  return true;
+  return pending.length === active.length;
 }
 
-async function loadCloudTransactions(){
+async function loadCloudTransactions(signal){
   if(!supabaseClient || !syncUser) return false;
   const {data, error} = await supabaseClient
     .from('shared_cash_transactions')
-    .select('id,store_id,type,category,description,value,transaction_date,deleted_at,updated_at');
+    .select('id,store_id,type,category,description,value,transaction_date,deleted_at,updated_at')
+    .abortSignal(signal);
+  if(signal.aborted) return false;
   if(error){
     updateSyncUi('Não consegui carregar os lançamentos. Verifique a internet.');
     return false;
@@ -869,8 +967,9 @@ async function loadCloudTransactions(){
   transactions = mergeById(remoteActive, pendingLocal);
   lsSet('deletedTransactionIds', [...deletedTransactionIds]);
   lsSet('transactions', transactions);
-  const pendingSynced = pendingLocal.length ? await upsertCloudTransactions(pendingLocal) : true;
-  if(!pendingRemoteDeletions.length) return pendingSynced;
+  // Um lançamento incompleto fica na cópia local sem bloquear os válidos.
+  const pendingSynced = await upsertCloudTransactions(pendingLocal.filter(hasTransactionType));
+  if(signal.aborted || !pendingRemoteDeletions.length) return pendingSynced;
   const {error: deletionError} = await supabaseClient
     .from('shared_cash_transactions')
     .update({deleted_at:new Date().toISOString(), updated_at:new Date().toISOString()})
@@ -907,11 +1006,13 @@ async function upsertCloudBills(items){
   return true;
 }
 
-async function loadCloudBills(){
+async function loadCloudBills(signal){
   if(!supabaseClient || !syncUser) return false;
   const {data, error} = await supabaseClient
     .from('shared_cash_bills')
-    .select('id,store_id,category,description,value,due_date,paid,paid_date,payment_transaction_id,updated_at,deleted_at');
+    .select('id,store_id,category,description,value,due_date,paid,paid_date,payment_transaction_id,updated_at,deleted_at')
+    .abortSignal(signal);
+  if(signal.aborted) return false;
   if(error){
     updateSyncUi('Não consegui carregar os boletos. Verifique a internet.');
     return false;
@@ -925,7 +1026,7 @@ async function loadCloudBills(){
   bills = mergeBillVersions(remoteBills, bills);
   const pendingLocal = bills.filter(item=>{
     const remote = remoteById.get(item.id);
-    return !remote || (item.updatedAt && item.updatedAt > remote.updatedAt);
+    return !remote || Date.parse(item.updatedAt) > Date.parse(remote.updatedAt);
   });
   lsSet('deletedBillIds', [...deletedBillIds]);
   lsSet('bills', bills);
@@ -933,7 +1034,7 @@ async function loadCloudBills(){
   const pendingRemoteDeletions = rows
     .filter(row=>!row.deleted_at && deletedBillIds.has(row.id))
     .map(row=>row.id);
-  if(!pendingRemoteDeletions.length) return pendingSynced;
+  if(signal.aborted || !pendingRemoteDeletions.length) return pendingSynced;
   const {error: deletionError} = await supabaseClient
     .from('shared_cash_bills')
     .update({deleted_at:new Date().toISOString(), updated_at:new Date().toISOString()})
@@ -1030,11 +1131,12 @@ function applyCloudTransactionChange(payload){
   updateSyncUi();
 }
 
-async function loadTransactionDeletions(){
+async function loadTransactionDeletions(signal){
   if(!supabaseClient || !syncUser) return false;
   const {data, error} = await supabaseClient
     .from('shared_cash_transaction_deletions')
-    .select('id');
+    .select('id').abortSignal(signal);
+  if(signal.aborted) return false;
   if(error){
     updateSyncUi('Não consegui carregar as exclusões. Verifique a internet.');
     return false;
@@ -1051,6 +1153,7 @@ async function loadTransactionDeletions(){
       return false;
     }
   }
+  if(signal.aborted) return false;
   lsSet('deletedTransactionIds', [...deletedTransactionIds]);
   transactions = activeTransactions(transactions);
   lsSet('transactions', transactions);
@@ -1071,11 +1174,12 @@ async function recordTransactionDeletion(id){
   return true;
 }
 
-async function loadBillDeletions(){
+async function loadBillDeletions(signal){
   if(!supabaseClient || !syncUser) return false;
   const {data, error} = await supabaseClient
     .from('shared_cash_bill_deletions')
-    .select('id');
+    .select('id').abortSignal(signal);
+  if(signal.aborted) return false;
   if(error){
     updateSyncUi('Não consegui carregar as exclusões de boletos. Verifique a internet.');
     return false;
@@ -1092,6 +1196,7 @@ async function loadBillDeletions(){
       return false;
     }
   }
+  if(signal.aborted) return false;
   lsSet('deletedBillIds', [...deletedBillIds]);
   bills = activeBills(bills);
   lsSet('bills', bills);
@@ -1140,12 +1245,12 @@ function scheduleCloudSync(){
   syncTimer = setTimeout(()=>{ pushCloudState(); }, 500);
 }
 
-async function loadCloudState(){
+async function loadCloudState(signal){
   if(!supabaseClient || !syncUser) return;
-  const {data, error} = await supabaseClient.from('shared_cash_state').select('data').eq('id', 'central').maybeSingle();
+  const {data, error} = await supabaseClient.from('shared_cash_state').select('data')
+    .eq('id', 'central').abortSignal(signal).maybeSingle();
   if(error){
-    updateSyncUi('Não consegui acessar a sincronização. Verifique a internet.');
-    return null;
+    throw error;
   }
   return data ? data.data : null;
 }
@@ -1191,16 +1296,21 @@ async function refreshCloudData({announce=false, force=false}={}){
     // O Safari pode congelar uma requisição quando o celular entra em segundo
     // plano. Não deixe essa promessa antiga bloquear todas as leituras futuras.
     console.warn('[sync] Descartando conferência antiga', {age});
+    syncReadController?.abort();
     syncRefreshPromise = null;
     syncRefreshAgain = false;
   }
   if(announce) updateSyncUi('Buscando os dados mais recentes…');
+  const controller = new AbortController();
+  const {signal} = controller;
+  syncReadController = controller;
   syncRefreshStartedAt = Date.now();
   const refreshTask = (async()=>{
     try{
       const previousSignature = syncViewSignature();
       console.info('[sync] Iniciando conferência completa');
-      const cloudStatePromise = loadCloudState().then(state=>{
+      const cloudStatePromise = loadCloudState(signal).then(state=>{
+        if(signal.aborted) return false;
         if(state) applyCloudState(state, false);
         return true;
       }).catch(error=>{
@@ -1208,10 +1318,11 @@ async function refreshCloudData({announce=false, force=false}={}){
         return false;
       });
       const [transactionsOk, billsOk, stateOk] = await Promise.all([
-        loadTransactionDeletions().then(ok=>ok ? loadCloudTransactions() : false),
-        loadBillDeletions().then(ok=>ok ? loadCloudBills() : false),
+        loadTransactionDeletions(signal).then(ok=>ok ? loadCloudTransactions(signal) : false),
+        loadBillDeletions(signal).then(ok=>ok ? loadCloudBills(signal) : false),
         cloudStatePromise,
       ]);
+      if(signal.aborted) return false;
       const success = Boolean(transactionsOk && billsOk && stateOk);
       if(previousSignature !== syncViewSignature()) render();
       if(success){
@@ -1225,6 +1336,7 @@ async function refreshCloudData({announce=false, force=false}={}){
       }
       return success;
     }catch(error){
+      if(signal.aborted) return false;
       console.error('[sync] Conferência interrompida', error);
       updateSyncUi('Sincronização interrompida. Tentarei novamente.');
       scheduleSyncRetry(5000);
@@ -1233,6 +1345,8 @@ async function refreshCloudData({announce=false, force=false}={}){
   })();
   const ownedPromise = withSyncTimeout(refreshTask, SYNC_REQUEST_TIMEOUT, 'A conferência dos dados')
     .catch(error=>{
+      if(signal.aborted) return false;
+      controller.abort();
       console.error('[sync] Conferência expirou', error);
       updateSyncUi('A conexão demorou demais. Reconectando…');
       scheduleSyncRetry(1000);
@@ -1246,6 +1360,7 @@ async function refreshCloudData({announce=false, force=false}={}){
     // Somente a execução ainda ativa pode liberar o bloqueio global.
     if(syncRefreshPromise === ownedPromise){
       syncRefreshPromise = null;
+      syncReadController = null;
       syncRefreshStartedAt = 0;
       if(syncRefreshAgain){
         syncRefreshAgain = false;
@@ -1387,6 +1502,7 @@ async function initSync(){
         const previousChannel = syncChannel;
         syncChannel = null;
         syncUser = null;
+        syncReadController?.abort();
         realtimeStatus = 'CLOSED';
         clearTimeout(syncRetryTimer);
         clearTimeout(syncResumeTimer);
@@ -1425,11 +1541,10 @@ document.getElementById('btnRefresh').onclick = async ()=>{
   toast('Sincronizando painel…');
   let synced = false;
   try{
-    if('serviceWorker' in navigator){
-      const registration = await navigator.serviceWorker.getRegistration();
-      if(registration) await registration.update();
-    }
-    if(realtimeStatus!=='SUBSCRIBED') await startRealtimeChannel();
+    navigator.serviceWorker?.getRegistration()
+      .then(registration=>registration?.update())
+      .catch(error=>console.warn('[app] Falha ao procurar atualização', error));
+    if(realtimeStatus!=='SUBSCRIBED') startRealtimeChannel().catch(error=>console.warn('[sync] Falha no Realtime', error));
     synced = await refreshCloudData({announce:true});
   }catch(error){
     console.error('[sync] Atualização manual falhou', error);
@@ -2119,6 +2234,7 @@ function renderActiveSection(includeSummary=true){
     renderBars();
   }else if(activeSection==='transactions') renderTxList();
   else if(activeSection==='bills') renderBillPanel();
+  else if(activeSection==='weekly') renderWeeklyPayables();
   else if(activeSection==='analytics') renderCashChart();
 }
 
@@ -2542,6 +2658,9 @@ document.getElementById('periodWeek').onclick = ()=>{ periodMode='week'; billPag
 document.querySelectorAll('.dashboard-nav-btn').forEach(button=>{
   button.onclick = ()=>switchDashboardSection(button.dataset.section);
 });
+document.getElementById('weeklyPrev').onclick = ()=>{ weeklyOffset--; renderWeeklyPayables(); };
+document.getElementById('weeklyToday').onclick = ()=>{ weeklyOffset = 0; renderWeeklyPayables(); };
+document.getElementById('weeklyNext').onclick = ()=>{ weeklyOffset++; renderWeeklyPayables(); };
 function switchBillView(view){
   billView = view;
   billSearch = '';
